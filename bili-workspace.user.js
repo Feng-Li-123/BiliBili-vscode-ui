@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bili Workspace · 工作界面
 // @namespace    local.bili-workspace
-// @version      0.7.2
+// @version      0.7.11
 // @description  B站工作界面；动态、直播、收藏夹、稍后再看、主站与视频采用 VS Code 风格，保留原生内容和操作，默认关闭。
 // @match        https://t.bilibili.com/*
 // @match        https://www.bilibili.com/*
@@ -15,16 +15,17 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_getTab
 // @grant        GM_saveTab
-// @homepageURL  https://github.com/Feng-Li-123/B-vscode-
-// @supportURL   https://github.com/Feng-Li-123/B-vscode-/issues
-// @updateURL    https://raw.githubusercontent.com/Feng-Li-123/B-vscode-/main/bili-workspace.user.js
-// @downloadURL  https://raw.githubusercontent.com/Feng-Li-123/B-vscode-/main/bili-workspace.user.js
+// @homepageURL  https://github.com/Feng-Li-123/BiliBili-vscode-ui
+// @supportURL   https://github.com/Feng-Li-123/BiliBili-vscode-ui/issues
+// @updateURL    https://raw.githubusercontent.com/Feng-Li-123/BiliBili-vscode-ui/main/bili-workspace.user.js
+// @downloadURL  https://raw.githubusercontent.com/Feng-Li-123/BiliBili-vscode-ui/main/bili-workspace.user.js
 // @license      MIT
 // ==/UserScript==
 
 /* Written independently; reference projects are documented in README.md.
  * Native feed, player and comment nodes are never moved, cloned or replaced.
- * No requests, account actions, page API hooks or extension-setting changes.
+ * No account actions, page API hooks or extension-setting changes.
+ * Followed-stream clicks may resolve a public room address with a credential-free GET.
  */
 (function biliWorkspace() {
   'use strict';
@@ -57,6 +58,7 @@
   );
   // This branch intentionally precedes every document read, observer and timer.
   if (!enabled) return;
+  if (redirectToOriginalLive()) return;
 
   let width = GM_getValue(KEY_WIDTH, 640) === 440 ? 440 : 640;
   let layout = GM_getValue(KEY_LAYOUT, 'split') === 'stacked' ? 'stacked' : 'split';
@@ -92,6 +94,8 @@
   let tabStateReady = !tabStorageAvailable;
   let tabReadTimer = 0;
   let queuedNavigation = null;
+  let liveRoomLookup = null;
+  let liveRoomMessage = '';
   const tabNodes = new Map();
   let sourceTab = null;
   const roots = new Map();
@@ -155,7 +159,7 @@
       && /^\/\d+\/favlist\/?$/.test(location.pathname)) {
       return 'favorites';
     }
-    if (location.hostname === 'live.bilibili.com' && /^\/\d+\/?$/.test(location.pathname)) {
+    if (location.hostname === 'live.bilibili.com' && /^\/(?:blanc\/)?\d+\/?$/.test(location.pathname)) {
       return 'live';
     }
     if (location.hostname === 'link.bilibili.com'
@@ -164,6 +168,33 @@
       return 'following';
     }
     return null;
+  }
+
+  function redirectToOriginalLive() {
+    if (kind !== 'live' || !/^\/\d+\/?$/.test(location.pathname)) return false;
+    // Evolved's "original live room" uses /blanc/:room to avoid event skins.
+    // Normalize before mounting the shell or the event app can paint beneath it.
+    const destination = new URL(location.href);
+    destination.pathname = `/blanc/${location.pathname.replace(/\//g, '')}`;
+    // A direct reload of an older numeric-room document can already carry our
+    // history marker. Transport it across replace() just like normal navigation,
+    // retaining the same room id, tab set and activity checkpoint.
+    const marked = history.state?.[STATE_KEY];
+    if (!destination.searchParams.has(TRANSFER_PARAM)
+      && validRoute(marked) && marked.version === WORKSPACE_VERSION
+      && (marked.tabStorage === true) === (typeof GM_getTab === 'function' && typeof GM_saveTab === 'function')) {
+      const token = crypto.randomUUID();
+      const saved = GM_getValue(KEY_TRANSFERS, []);
+      const transfers = Array.isArray(saved) ? saved.filter(item =>
+        item && Date.now() - item.time < 120000).slice(-31) : [];
+      GM_setValue(KEY_TRANSFERS, [...transfers, {
+        token, time: Date.now(), page: `live/${location.pathname.replace(/\//g, '')}`,
+        route: { ...validRoute(marked), version: WORKSPACE_VERSION, tabStorage: marked.tabStorage === true },
+      }]);
+      destination.searchParams.set(TRANSFER_PARAM, token);
+    }
+    location.replace(destination.href);
+    return true;
   }
 
   function workspacePage(href) {
@@ -208,10 +239,10 @@
         }
         return workspacePage(video.href);
       }
-      if (url.hostname === 'live.bilibili.com' && /^\/\d+\/?$/.test(url.pathname)) {
-        const room = url.pathname.replace(/\//g, '');
+      if (url.hostname === 'live.bilibili.com' && /^\/(?:blanc\/)?\d+\/?$/.test(url.pathname)) {
+        const room = url.pathname.split('/').filter(Boolean).pop();
         return {
-          id: `live/${room}`, kind: 'live', url: `https://live.bilibili.com/${room}`,
+          id: `live/${room}`, kind: 'live', url: `https://live.bilibili.com/blanc/${room}`,
           label: `◉ stream-${room}.log`,
         };
       }
@@ -577,6 +608,7 @@
 
   function navigateWorkspace(page) {
     if (!page || stopped || pendingNavigation) return;
+    cancelFollowedRoomLookup();
     saveFeedPosition();
     saveCodeDraft();
     if (page.id === currentPage?.id) {
@@ -745,21 +777,123 @@
     return event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
   }
 
+  function followedRoomEntry(target) {
+    if (target?.closest?.('button, input, textarea, [contenteditable="true"]')) return null;
+    // The avatar and its live badge also enter the room through native JS;
+    // handle them before their space-link default or new-tab listener can run.
+    const entry = target?.closest?.(
+      '.favourite-card .avatar, .favourite-card a.avatar-pic, '
+      + '.favourite-card a.anchor-name, .favourite-card a.title, .favourite-card .live-detail');
+    const card = entry?.closest('.favourite-card');
+    const detail = card?.querySelector('.live-detail');
+    if (!detail) return null;
+    let direct = null;
+    let mid = null;
+    try {
+      const href = detail.getAttribute('href');
+      const page = href ? workspacePage(new URL(href, location.href).href) : null;
+      if (page?.kind === 'live') direct = page;
+      const profile = card.querySelector('a.anchor-name[href], a.avatar-pic[href]');
+      const owner = profile && new URL(profile.getAttribute('href'), location.href);
+      if (owner?.protocol === 'https:' && owner.hostname === 'space.bilibili.com'
+        && !owner.port && !owner.username && !owner.password) {
+        mid = /^\/([1-9]\d{0,19})\/?$/.exec(owner.pathname)?.[1] || null;
+      }
+    } catch { /* A malformed card must never open an unvalidated destination. */ }
+    const name = card.querySelector('a.title')?.textContent?.trim()
+      || card.querySelector('a.anchor-name')?.textContent?.trim();
+    return { card, direct, mid, label: name ? `◉ ${name.slice(0, 100)}` : undefined };
+  }
+
+  function cancelFollowedRoomLookup() {
+    const lookup = liveRoomLookup;
+    liveRoomLookup = null;
+    liveRoomMessage = '';
+    if (!lookup) return;
+    clearTimeout(lookup.timer);
+    lookup.controller.abort();
+    lookup.card.removeAttribute('aria-busy');
+  }
+
+  function commitFollowedRoom(page, label) {
+    if (stopped || pendingNavigation || pageKind() !== 'following') return;
+    if (!tabStateReady) {
+      queuedNavigation = { page, label };
+      return;
+    }
+    rememberPage(page, label);
+    navigateWorkspace(page);
+  }
+
+  async function openFollowedRoom(entry) {
+    if (stopped || pendingNavigation || liveRoomLookup?.card === entry.card) return;
+    cancelFollowedRoomLookup();
+    if (entry.direct) {
+      commitFollowedRoom(entry.direct, entry.label);
+      return;
+    }
+    if (!entry.mid) {
+      liveRoomMessage = 'Stream address unavailable · click to retry';
+      scheduleScan();
+      return;
+    }
+    const lookup = { card: entry.card, controller: new AbortController(), timer: 0 };
+    liveRoomLookup = lookup;
+    liveRoomMessage = 'Resolving stream…';
+    entry.card.setAttribute('aria-busy', 'true');
+    scheduleScan();
+    lookup.timer = setTimeout(() => lookup.controller.abort(), 8000);
+    try {
+      const url = new URL('https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld');
+      url.searchParams.set('mid', entry.mid);
+      // Read only the public room ID. Never send cookies, use media URLs or
+      // replace the site's window.open, fetch or component event handlers.
+      const response = await fetch(url.href, {
+        credentials: 'omit', mode: 'cors', referrerPolicy: 'no-referrer',
+        signal: lookup.controller.signal,
+      });
+      if (!response.ok) throw new Error('room-request');
+      const result = await response.json();
+      const id = String(result?.data?.roomid || '');
+      if (result?.code !== 0 || result.data?.roomStatus !== 1
+        || !/^[1-9]\d{0,19}$/.test(id)) throw new Error('room-address');
+      if (liveRoomLookup !== lookup || stopped || pendingNavigation
+        || pageKind() !== 'following' || !entry.card.isConnected) return;
+      const page = workspacePage(`https://live.bilibili.com/${id}`);
+      if (!page || page.kind !== 'live') throw new Error('room-address');
+      liveRoomLookup = null;
+      liveRoomMessage = '';
+      commitFollowedRoom(page, entry.label);
+    } catch {
+      if (liveRoomLookup === lookup && !stopped && !pendingNavigation) {
+        liveRoomMessage = 'Stream lookup failed · click to retry';
+      }
+    } finally {
+      clearTimeout(lookup.timer);
+      if (liveRoomLookup === lookup) liveRoomLookup = null;
+      if (!liveRoomLookup || liveRoomLookup.card !== entry.card) {
+        entry.card.removeAttribute('aria-busy');
+      }
+      scheduleScan();
+    }
+  }
+
   function openInWorkspace(event) {
     if (!plainClick(event) || event.defaultPrevented) return;
     if (kind === 'following') {
-      const name = event.target?.closest?.('.favourite-card a.anchor-name, .favourite-card a.title');
-      const detail = name?.closest('.favourite-card')?.querySelector('.live-detail');
-      if (detail) {
+      const entry = followedRoomEntry(event.target);
+      if (entry) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        detail.click();
+        void openFollowedRoom(entry);
         return;
       }
     }
     const target = event.target?.closest?.('a[href]');
+    // The dynamic card's watch-later DIV is inside the video link. Let its
+    // native handler receive the click before intercepting ordinary navigation.
     if (!target || event.target.closest(
-      'button, input, textarea, .bili-watch-later, [contenteditable="true"]')) return;
+      'button, input, textarea, .bili-watch-later, .bili-dyn-card-video__mark, [contenteditable="true"]')) return;
     const page = workspacePage(target.href);
     if (!page) return;
     // Current-page shell links keep their existing preview-view handler.
@@ -816,6 +950,12 @@
       listen(window, 'popstate', checkRoute);
       listen(window, 'hashchange', checkRoute);
       listen(document, 'fullscreenchange', updateScreen);
+      if (kind === 'live') {
+        listen(window, 'resize', scheduleScan);
+        listen(document, 'click', event => {
+          if (event.target instanceof Element && event.target.closest('.be-settings')) scheduleScan();
+        }, true);
+      }
       if (kind === 'video') {
         // Media events do not bubble; capture also covers a replacement video.
         for (const event of ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'error']) {
@@ -824,6 +964,7 @@
       }
       listen(window, 'pagehide', event => {
         pendingNavigation = true;
+        cancelFollowedRoomLookup();
         clearTimeout(resumeTimer);
         // Tampermonkey may already have disconnected its ports in pagehide.
         // Save in the earlier navigation event, never write GM storage here.
@@ -912,6 +1053,7 @@
   function scan() {
     if (stopped || pendingNavigation) return;
     bindPlayer();
+    syncLiveToastPosition();
     scanComments();
     syncContentVisibility();
     syncLibraryNavigation();
@@ -919,7 +1061,7 @@
     const count = document.querySelectorAll('.bili-dyn-list__item').length;
     const counter = document.getElementById('bwc-status-count');
     const text = view === 'code' ? (editor?.editing ? 'Plain Text · Editing' : 'Code Preview')
-      : resumeMessage || (
+      : liveRoomMessage || resumeMessage || (
       kind === 'dynamic' ? `${count} records`
       : kind === 'home' ? `${[...document.querySelectorAll(
         '.recommended-container_floor-aside .bili-video-card, .recommended-container_floor-aside .bili-live-card',
@@ -1484,6 +1626,50 @@
       measuredWidth = actual;
       document.documentElement.style.setProperty('--bwc-video-height', `${actual * 9 / 16}px`);
     }
+    syncLiveToastPosition();
+  }
+
+  function syncLiveToastPosition() {
+    if (stopped || kind !== 'live') return;
+    const root = document.documentElement;
+    let position = null;
+    const player = targetPlayer?.getBoundingClientRect();
+    const column = document.querySelector('#player-ctnr')?.getBoundingClientRect();
+    const chat = document.querySelector('#aside-area-vm')?.getBoundingClientRect();
+    // There is no equivalent blank region in the stacked/fullscreen layouts.
+    // Leave Evolved's native placement alone when a safe region does not exist.
+    if (!root.classList.contains('bwc-expanded') && player?.width > 0
+      && column?.width > 0 && chat?.width > 0 && chat.left >= column.right - 1) {
+      const top = Math.max(100, player.bottom + 16);
+      const bottom = window.innerHeight - 34;
+      let left = Math.max(16, column.left);
+      const right = Math.min(column.right, chat.left - 16, window.innerWidth - 16);
+      const tools = document.querySelector(
+        '.be-settings .widgets-panel-popup.open .widgets-panel',
+      )?.getBoundingClientRect();
+      if (tools?.width > 0 && tools.bottom > top && tools.top < bottom) {
+        left = Math.max(left, tools.right + 16);
+      }
+      if (right - left >= 200 && bottom - top >= 100) {
+        const width = Math.min(400, right - left);
+        position = {
+          left: left + (right - left - width) / 2,
+          top, width, height: bottom - top,
+        };
+      }
+    }
+    const ready = Boolean(position);
+    if (root.classList.contains('bwc-live-toast-positioned') !== ready) {
+      root.classList.toggle('bwc-live-toast-positioned', ready);
+    }
+    for (const name of ['left', 'top', 'width', 'height']) {
+      const property = `--bwc-live-toast-${name}`;
+      if (!position) root.style.removeProperty(property);
+      else {
+        const value = `${Math.round(position[name] * 100) / 100}px`;
+        if (root.style.getPropertyValue(property) !== value) root.style.setProperty(property, value);
+      }
+    }
   }
 
   function updateScreen() {
@@ -1497,6 +1683,7 @@
       document.documentElement.classList.toggle('bwc-expanded', expanded);
     }
     if (!expanded) measurePlayer();
+    else syncLiveToastPosition();
   }
 
   function scanComments(scope = document) {
@@ -1580,6 +1767,7 @@
     saveCodeDraft();
     if (editor) clearTimeout(editor.timer);
     stopped = true;
+    cancelFollowedRoomLookup();
     cancelAnimationFrame(frame);
     clearInterval(observerTimer);
     clearTimeout(restoreTimer);
@@ -1605,9 +1793,11 @@
       CLASS, 'bwc-video', 'bwc-dynamic', 'bwc-home', 'bwc-following', 'bwc-live',
       'bwc-favorites', 'bwc-watchlater',
       'bwc-expanded', 'bwc-small-player', 'bwc-video-playing',
+      'bwc-live-toast-positioned',
       'bwc-code-open', 'bwc-layout-split', 'bwc-layout-stacked',
     );
-    for (const name of ['--bwc-player-width', '--bwc-video-height']) {
+    for (const name of ['--bwc-player-width', '--bwc-video-height',
+      '--bwc-live-toast-left', '--bwc-live-toast-top', '--bwc-live-toast-width', '--bwc-live-toast-height']) {
       document.documentElement.style.removeProperty(name);
     }
     for (const [icon, attrs] of originalIcons) {
@@ -2629,6 +2819,107 @@ html.bwc-live:not(.bwc-expanded) #chat-control-panel-vm .send-btn-wrapper { flex
 html.bwc-live:not(.bwc-expanded) #chat-control-panel-vm .send-btn {
   height: 34px !important; margin: 0 4px !important; padding: 0 14px !important;
   background: #0e639c !important; color: #fff !important; border-color: #0e639c !important;
+}
+/* Preserve Evolved's original badge widget and handlers, not an account API copy.
+   Only its function trigger and panel presentation change in the live preview. */
+/* Center Evolved notifications in the measured blank below the player,
+   between the open tools panel and chat column, not at the viewport's right.
+   Keep original notification nodes, timers and account-action handlers. */
+html.bwc-active.bwc-live.bwc-live-toast-positioned:not(.bwc-expanded) .toast-card-container {
+  box-sizing: border-box !important;
+  inset: var(--bwc-live-toast-top) auto auto var(--bwc-live-toast-left) !important;
+  width: var(--bwc-live-toast-width) !important; height: var(--bwc-live-toast-height) !important;
+  padding: 0 !important; align-items: stretch !important; justify-content: center !important;
+  pointer-events: none !important; z-index: 100003 !important;
+}
+html.bwc-active.bwc-live.bwc-live-toast-positioned:not(.bwc-expanded) .toast-card-container > * {
+  min-width: 0 !important; max-width: 100% !important; flex-shrink: 0;
+  max-height: calc(100% - 16px) !important; overflow: auto !important;
+}
+html.bwc-active.bwc-live:is(.bwc-code-open, .bwc-expanded) .be-settings {
+  display: none !important;
+}
+html.bwc-active.bwc-live:not(.bwc-code-open):not(.bwc-expanded)
+body:has(> .be-settings) .bwc-activity {
+  bottom: 70px; overflow-y: auto; scrollbar-width: thin;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar {
+  position: fixed !important; inset: auto auto 26px 0 !important;
+  width: var(--bwc-rail) !important; transform: none !important; z-index: 100004 !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar > :not([title="功能"]) {
+  display: none !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar > [title="功能"] {
+  box-sizing: border-box !important; display: grid !important; place-items: center;
+  width: 100% !important; height: 42px !important; margin: 0 !important; padding: 0 !important;
+  border: 0 !important; border-radius: 0 !important; background: #181818 !important;
+  color: #9999a2 !important; opacity: 1 !important; transform: none !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar > [title="功能"]::after {
+  inset: 0 !important; width: 100% !important; height: 100% !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar > [title="功能"] .be-icon {
+  display: inline-flex !important; width: 22px !important; height: 22px !important;
+  color: inherit !important; fill: currentColor !important; --size: 22px !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded)
+.be-settings > .sidebar > [title="功能"] :is(.custom-icon, svg) {
+  display: block !important; width: 100% !important; height: 100% !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings > .sidebar > [title="功能"]:is(:hover, .open) {
+  background: #2a2d2e !important; color: #75beff !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel-popup {
+  position: fixed !important; inset: auto auto 76px calc(var(--bwc-rail) + 8px) !important;
+  transform: none !important; z-index: 100005 !important;
+  max-width: calc(100vw - var(--bwc-rail) - 24px) !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel {
+  box-sizing: border-box; width: min(272px, calc(100vw - var(--bwc-rail) - 24px));
+  min-height: 0; max-height: calc(100dvh - 184px); overflow-y: auto;
+  padding: 14px; background: #252526 !important; color: #d4d4d4 !important;
+  border: 1px solid #454549; border-radius: 4px; box-shadow: 0 6px 22px #0006;
+  font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel-header {
+  font-size: 0; margin-bottom: 10px;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel-header .be-icon {
+  display: none;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel-header::after {
+  content: "TOOLS"; font: 11px/20px Consolas, monospace; letter-spacing: 1px; color: #9999a2;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widget-items {
+  width: 100%; min-width: 0;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widget-items > :not(
+  :has(input[placeholder="点赞次数"])
+) { display: none !important; }
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widget-items > :has(
+  input[placeholder="点赞次数"]
+) {
+  box-sizing: border-box; width: 100%; margin: 0; font-size: 13px;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widget-items:not(
+  :has(input[placeholder="点赞次数"])
+)::after {
+  content: "Enable badgeKeepalive in Bilibili Evolved."; color: #9999a2; overflow-wrap: anywhere;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel .title {
+  color: #ce9178 !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel :is(.be-button, .be-textbox) {
+  background: #2d2d30 !important; color: #d4d4d4 !important;
+  border-color: #55555d !important; box-shadow: 0 0 0 1px #454549;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel .be-button:hover {
+  background: #37373d !important;
+}
+html.bwc-active.bwc-live:not(.bwc-expanded) .be-settings .widgets-panel input {
+  box-sizing: border-box; width: 100%; min-width: 0;
+  color: #d4d4d4 !important; background: transparent !important;
 }
 html.bwc-active bili-comments {
   display: block !important; min-width: 0 !important; width: 100% !important;
